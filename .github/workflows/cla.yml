@@ -1,0 +1,98 @@
+name: CLA
+
+# Fails a pull request until everyone with a commit in it has signed the CLA.
+# Repos call it on `pull_request_target` and `issue_comment`. It reads GitHub's
+# API only and never checks out or runs the pull request's code.
+#
+# Signatures are kept in signatures/cla.json on the calling repo's
+# `cla-signatures` branch, so people sign once per repo.
+
+on:
+  workflow_call:
+    inputs:
+      document:
+        description: Link to the CLA that people sign.
+        type: string
+        default: https://github.com/Auto-Tournament/auto-tournament/blob/main/CLA.md
+
+permissions:
+  contents: write
+  pull-requests: write
+  actions: write
+
+env:
+  SENTENCE: I have read the CLA Document and I hereby sign the CLA
+
+jobs:
+  cla:
+    runs-on: ubuntu-latest
+    if: >-
+      github.event_name != 'issue_comment' ||
+      (github.event.issue.pull_request &&
+      contains(github.event.comment.body, 'I have read the CLA Document and I hereby sign the CLA'))
+    steps:
+      - name: Check everyone has signed
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          REPO_ID: ${{ github.repository_id }}
+          PR: ${{ github.event.pull_request.number || github.event.issue.number }}
+          EVENT: ${{ github.event_name }}
+          ACTION: ${{ github.event.action }}
+          ATTEMPT: ${{ github.run_attempt }}
+          DOCUMENT: ${{ inputs.document }}
+          COMMENT: ${{ github.event.comment.body }}
+          COMMENT_ID: ${{ github.event.comment.id }}
+          COMMENT_AT: ${{ github.event.comment.created_at }}
+          COMMENTER_ID: ${{ github.event.comment.user.id }}
+        run: |
+          FILE="repos/$REPO/contents/signatures/cla.json"
+          RECORD=$(gh api "$FILE?ref=cla-signatures")
+          SIGNATURES=$(jq -r .content <<<"$RECORD" | base64 -d)
+
+          # The pull request's author, plus the author of every commit in it.
+          PEOPLE=$({
+            gh api "repos/$REPO/pulls/$PR" --jq '.user | [.login, .id, .type] | @tsv' &&
+              gh api "repos/$REPO/pulls/$PR/commits" --paginate --jq '.[].author | select(.login) | [.login, .id, .type] | @tsv'
+          } | sort -u)
+
+          MISSING=()
+          while IFS=$'\t' read -r LOGIN ID TYPE; do
+            case "$LOGIN" in sivert-io|grytchat|claude) continue ;; esac
+            if [ "$TYPE" = "Bot" ]; then continue; fi
+            if jq -e --argjson id "$ID" 'any(.signedContributors[]; .id == $id)' <<<"$SIGNATURES" >/dev/null; then
+              echo "$LOGIN has signed."; continue
+            fi
+            if [ "$EVENT" = "issue_comment" ] && [ "$ID" = "$COMMENTER_ID" ] && grep -qxF "$SENTENCE" <<<"${COMMENT//$'\r'/}"; then
+              SIGNATURES=$(jq --arg name "$LOGIN" --argjson id "$ID" --argjson comment "$COMMENT_ID" --arg at "$COMMENT_AT" --argjson repo "$REPO_ID" --argjson pr "$PR" \
+                '.signedContributors += [{name: $name, id: $id, comment_id: $comment, created_at: $at, repoId: $repo, pullRequestNo: $pr}]' <<<"$SIGNATURES")
+              gh api -X PUT "$FILE" -f branch=cla-signatures -f message="$LOGIN signed the CLA in #$PR" \
+                -f sha="$(jq -r .sha <<<"$RECORD")" -f content="$(base64 -w0 <<<"$SIGNATURES")" --silent
+              echo "$LOGIN signed just now."
+              continue
+            fi
+            MISSING+=("$LOGIN")
+          done <<<"$PEOPLE"
+
+          # A comment's run only records the signature. It isn't attached to the PR,
+          # so rerun the PR's own failed check, which says pass or fail.
+          if [ "$EVENT" = "issue_comment" ]; then
+            HEAD=$(gh api "repos/$REPO/pulls/$PR" --jq .head.sha)
+            gh api "repos/$REPO/actions/runs?event=pull_request_target&head_sha=$HEAD" --jq '.workflow_runs[] | select(.name == "CLA" and .conclusion == "failure") | .id' |
+              while read -r RUN; do gh api -X POST "repos/$REPO/actions/runs/$RUN/rerun" --silent; echo "Reran $RUN."; done
+            exit 0
+          fi
+          if [ ${#MISSING[@]} -eq 0 ]; then exit 0; fi
+
+          if [ "$ACTION" = "opened" ] && [ "$ATTEMPT" = "1" ]; then
+            gh api "repos/$REPO/issues/$PR/comments" --silent -f body="Thanks for the pull request! Before it can be merged, please read [the CLA]($DOCUMENT) and sign it by commenting this line:
+
+          \`\`\`
+          $SENTENCE
+          \`\`\`
+
+          Still to sign: ${MISSING[*]/#/@}. You only need to do this once in this repo."
+          fi
+          echo "::error::Not signed yet: ${MISSING[*]}. Comment \"$SENTENCE\" on this pull request. See $DOCUMENT"
+          exit 1
