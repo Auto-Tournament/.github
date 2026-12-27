@@ -1,8 +1,8 @@
 name: CLA
 
 # Fails a pull request until everyone with a commit in it has signed the CLA.
-# Repos call it on `pull_request_target` and `issue_comment`. It reads GitHub's
-# API only and never checks out or runs the pull request's code.
+# Repos call it on `pull_request_target` and `issue_comment`. It only talks to
+# GitHub's API and never checks out or runs the pull request's code.
 #
 # Signatures are kept in signatures/cla.json on the calling repo's
 # `cla-signatures` branch, so people sign once per repo.
